@@ -1,16 +1,20 @@
 import './styles.css';
 import './workbench.css';
+import './fastrua-shell.css';
+import './fastrua-layout.css';
 import joints from './joints.json';
 import { createTwin } from './twin.js';
 import { createCamera } from './camera.js';
 import { createDepth, depthPanel } from './depth.js';
+import { calibratedJoints, tcpTelemetry, gripperPanel, mountGripperControl } from './fastrua-endpoint.js';
 import { createWorkspace } from './workspace.js';
 import { chart, createTelemetry, jointRangeTable } from './telemetry.js';
+import { trajectoryPanel } from './fastrua-trajectory.js';
+import { motionReportPanel } from './fastrua-motion-analysis.js';
+import { installChartZoom } from './fastrua-chart-zoom.js';
 import { historyToolbar, createHistory } from './history.js';
 import { episodePage, createEpisodes } from './episodes.js';
-import workcell from './workcell.json';
 import { jointAngle, jointPosition, angleSpeed } from './joint-units.js';
-import bot from 'lucide-static/icons/bot.svg?raw';
 import rotate from 'lucide-static/icons/rotate-ccw.svg?raw';
 import lock from 'lucide-static/icons/lock.svg?raw';
 import cameraIcon from 'lucide-static/icons/video.svg?raw';
@@ -30,6 +34,7 @@ const minJogSpeed = 75;
 const maxJogSpeed = 210;
 const draft = joints.map(() => ({ pos: 2048, acc: 100, speed: maxJogSpeed }));
 let state = {};
+let stateDelayed = false, pollFailures = 0, heartbeatPending = false;
 let key;
 let frames = [];
 let selected = -1;
@@ -75,16 +80,23 @@ try {
 
 $('#app').innerHTML = `
 <header class="app-bar">
-  <a class="brand" href="#control" aria-label="NexArm 机械臂实验台"><span>${bot}</span><b>NexArm</b><i></i><small>机械臂实验台</small></a>
+  <a class="brand" href="#control" aria-label="NexArm 机械臂实验台"><span aria-hidden="true">N</span><b>NexArm</b><i></i><small>机械臂实验台</small></a>
   <div class="status-items"><a id="episode-indicator" href="#capture" hidden></a><span id="link" class="connection"><i></i><span>等待连接</span></span><span id="voltage" class="metric">— V</span><span id="firmware" class="metric">—</span>
   <button id="arm" class="arm-button" type="button" disabled>${lock}<span>启用控制</span></button><button id="motion-stop" class="danger-button" type="button" disabled>停止</button></div>
 </header>
 <nav class="page-nav" aria-label="工作台页面">
-  <a href="#control">机械臂控制</a><a href="#telemetry">运动遥测</a><a href="#capture">数据采集</a><a href="#actions">动作组与调试</a>
+  <a href="#control">机械臂控制</a>
+  <a href="#telemetry">运动遥测</a>
+  <a href="#capture">数据采集</a>
+  <a href="#actions">动作组与调试</a>
+  <a href="/fastrua/real/">Fast-RUA 真机</a>
+  <a href="/fastrua/real/calibration/">相机标定</a>
+  <a href="/fastrua/">Fast-RUA 仿真</a>
+  <a href="/fastrua/rl/">强化学习</a>
 </nav>
-${historyToolbar}
 <main class="workspace">
   <div class="work-page" id="page-control">
+  <details class="history-panel" id="control-history"><summary>操作记录</summary>${historyToolbar}</details>
   <section class="visuals" aria-label="并列监控">
     <section class="view-panel panel" aria-label="数字孪生">
       <header class="panel-header">
@@ -100,7 +112,7 @@ ${historyToolbar}
           <div><strong>三维目标编辑</strong><span>拖动坐标箭头调整 XYZ，拖动空白处旋转视角</span></div>
           <output id="target-preview-coordinates">—</output>
           <div class="target-editor-actions"><label>步长<select id="target-snap"><option value="1">1 mm</option><option value="5">5 mm</option><option value="10">10 mm</option></select></label>${['X','Y','Z'].map(axis => `<button type="button" data-target-nudge="${axis}:-1" aria-label="目标 ${axis} 减小">${axis}−</button><button type="button" data-target-nudge="${axis}:1" aria-label="目标 ${axis} 增大">${axis}+</button>`).join('')}</div>
-          <div class="target-editor-actions"><button type="button" id="target-confirm">确认目标并检查路径</button><button type="button" id="target-cancel">取消</button><span>选点只修改目标，执行仍需点击“移动到目标”</span></div>
+          <div class="target-editor-actions"><button type="button" id="target-confirm">应用坐标</button><button type="button" id="target-cancel">取消</button></div>
         </div>
       </div>
       <footer class="view-footer"><span><span class="legend-dot"></span> 末端 <span class="legend-dot target-dot"></span> 目标</span><span id="rate">等待六轴反馈</span></footer>
@@ -124,28 +136,32 @@ ${historyToolbar}
   </section>
   <div class="analysis-layout">
     <section class="coordinate-panel panel" aria-labelledby="coordinate-title">
-      <header class="panel-header"><div class="panel-title"><h2 id="coordinate-title">末端与关节控制</h2></div><div class="views"><button id="take-tcp" type="button">取当前位置</button><button id="park" type="button" class="park-button" disabled>${rotate} 复位</button></div></header>
+      <header class="panel-header"><div class="panel-title"><h2 id="coordinate-title">末端控制</h2></div><div class="views"><button id="take-tcp" type="button">取当前位置</button><button id="park" type="button" class="park-button" disabled>${rotate} 复位</button></div></header>
       <div class="coordinate-content">
-        <div class="current-tcp"><span>当前末端</span><output id="tcp-reading">—</output></div>
         <form id="target-form">
-          <div class="coordinates">${['X', 'Y', 'Z'].map(axis => `<label for="target-${axis}"><span>${axis}</span><input id="target-${axis}" type="number" min="${axis === 'Z' ? workcell.floor_mm + 5.1 : -workcell.max_reach_mm}" max="${workcell.max_reach_mm}" step="any" required aria-label="${axis} 目标坐标（毫米）" /></label>`).join('')}</div>
-          <div class="coordinate-actions"><button id="pick-target" type="button" aria-pressed="false" title="在三维视图中调整目标 XYZ">三维选点</button><button id="preview-target" type="submit">检查路径</button><button id="move-target" class="primary-button" type="button" disabled>移动到目标</button></div>
+          <div class="coordinates">${['X', 'Y', 'Z'].map(axis => `<label for="target-${axis}"><span>${axis}</span><input id="target-${axis}" type="number" min="-600" max="600" step="any" required aria-label="${axis} 目标坐标（毫米）" /></label>`).join('')}</div>
+          <div class="coordinate-actions"><button id="pick-target" type="button" aria-pressed="false" title="在三维视图中调整目标 XYZ">三维选点</button><button id="move-target" class="primary-button" type="button" disabled>移动到目标</button><button id="preview-target" type="submit">预览路径</button></div>
         </form>
+        ${tcpTelemetry}
         <p id="plan-notice" class="plan-notice" role="status" aria-live="polite"></p>
         <p id="notice" class="notice" role="status" aria-live="polite"></p>
       </div>
       <form class="manual-form" id="joint-target-form">
-        <div class="manual-heading"><h3>关节控制</h3><span>目标角度 (°)</span><button id="read-joint-targets" type="button">取实测</button></div>
+        <div class="manual-heading"><h3>关节目标</h3><span>目标角度 (°)</span><div class="joint-actions"><button id="move-joints" class="primary-button" type="submit" disabled>移动关节</button><button id="read-joint-targets" type="button">取实测</button></div></div>
         <div class="manual-inputs" aria-label="六轴目标角度">${joints.map((joint, i) => `<label title="${joint.name}"><span>J${i + 1}</span><input type="number" min="-360" max="360" step="0.01" id="manual-${i}" placeholder="—" aria-label="J${i + 1} 目标角度（度）" /></label>`).join('')}</div>
-        <div class="manual-footer"><span id="manual-state" role="status"></span><button id="move-joints" class="primary-button" type="submit" disabled>移动关节</button></div>
+        <p id="manual-state" class="manual-result" role="status"></p>
       </form>
+      ${gripperPanel}
     </section>
     ${chart('angle')}
+    ${trajectoryPanel}
     ${jointRangeTable()}
   </div>
+  ${motionReportPanel}
   </div>
   <div class="work-page" id="page-telemetry" hidden>
     <div class="page-heading"><h1>运动遥测与操作回看</h1><span>历史记录持续保留 · 时间轴可缩放 · 紫线为所选记录的末端轨迹</span></div>
+    <div id="telemetry-history"></div>
     <nav class="signal-nav" aria-label="遥测信号">${[['angle','关节角度'],['tcp','末端轨迹'],['speed','角速度'],['acceleration','角加速度'],['error','跟踪误差'],['gripper','夹爪开度'],['sync','画面同步']].map(([key,label]) => `<button type="button" data-signal="${key}" aria-pressed="${key === 'angle'}">${label}</button>`).join('')}</nav>
     <div class="chart-grid telemetry-grid">${['angle', 'speed', 'acceleration', 'tcp', 'gripper', 'error', 'sync'].map(signal => chart(signal)).join('')}</div>
     <div class="chart-grid geometry-grid">${chart('range')}${chart('workspace')}</div>
@@ -258,7 +274,10 @@ const twin = createTwin($('#canvas-host'), message => {
   $('#model-note').textContent = message;
 });
 
+installChartZoom();
 const telemetry = createTelemetry();
+const updateGripper = mountGripperControl(perform);
+let lastParkMessage;
 createHistory(telemetry, twin);
 const camera = createCamera($('#wrist-camera'), feedback => twin.update(feedback), frame => {
   telemetry.camera(frame.stamp, frame.skew);
@@ -280,6 +299,9 @@ function showPage() {
     if (shown) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
+  const historyHost = $(activePage === 'telemetry' ? '#telemetry-history' : '#control-history');
+  const historyBar = $('.history-toolbar');
+  if (historyBar.parentElement !== historyHost) historyHost.append(historyBar);
   if (activePage === 'capture') {
     episodes.refresh();
   } else {
@@ -377,7 +399,7 @@ async function api(action, data = {}, retry = true) {
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json', 'X-Control-Key': key },
     body: JSON.stringify(data),
-    signal: AbortSignal.timeout(['download', 'board-run', 'capture-start'].includes(action) ? 30000 : 5000),
+    signal: AbortSignal.timeout(action === 'heartbeat' ? 1000 : ['download', 'board-run', 'capture-start'].includes(action) ? 30000 : 5000),
   });
   if (response.status === 403 && retry) {
     key = null;
@@ -389,7 +411,7 @@ async function api(action, data = {}, retry = true) {
 }
 
 function liveControl() {
-  return state.connected && state.power_ok && state.armed && armedLocally && !state.task && !state.moving && state.board == null;
+  return !stateDelayed && state.connected && state.power_ok && state.armed && armedLocally && !state.task && !state.moving && !state.console_motion?.active && state.board == null;
 }
 
 function cancelJog() {
@@ -616,6 +638,7 @@ for (const action of ['download', 'board-run', 'erase']) {
 }
 
 function render() {
+  updateGripper(state, liveControl() && !busy);
   for (const row of document.querySelectorAll('[data-joint-monitor]')) {
     const i = Number(row.dataset.jointMonitor), actual = state.angles?.[i], command = state.action_angles?.[i];
     const values = [actual, command, actual != null && command != null ? command - actual : null, state.velocity?.[i]];
@@ -624,14 +647,14 @@ function render() {
   const enabled = liveControl() && !busy;
   const maintenance = enabled && !state.remote_control;
   const editing = !state.task;
-  $('#link').classList.toggle('online-link', Boolean(state.connected));
-  $('#link span').textContent = state.connected ? 'USB 已连接' : transportLost ? '服务未连接' : state.port ? '等待控制板回复' : '等待 USB';
+  $('#link').classList.toggle('online-link', Boolean(state.connected) && !stateDelayed);
+  $('#link span').textContent = transportLost ? '服务未连接' : stateDelayed ? '状态更新延迟' : state.connected ? 'USB 已连接' : state.port ? '等待控制板回复' : '等待 USB';
   $('#link').title = transportLost ? '无法连接服务器，请检查网络和控制台地址' : state.message || '';
   $('#voltage').textContent = state.voltage == null ? '— V' : `${state.voltage.toFixed(2)} V`;
   $('#voltage').title = state.bridge ? '切换运动通道前的实测电压' : '主控实测电压';
   $('#firmware').textContent = state.firmware ? `ESP32 ${state.firmware.esp}` : '—';
   $('#arm span').textContent = state.remote_view ? '仅查看' : state.armed ? '锁定控制' : state.operator_busy ? '控制被占用' : '启用控制';
-  $('#arm').disabled = state.remote_view || busy || (!state.armed && (!state.connected || !state.power_ok || state.operator_busy));
+  $('#arm').disabled = state.remote_view || stateDelayed || busy || (!state.armed && (!state.connected || !state.power_ok || state.operator_busy));
   $('#arm').title = state.remote_view ? '当前页面仅可查看' : transportLost ? '服务器连接尚未恢复' : state.armed ? '锁定当前控制会话' : state.operator_busy ? '另一个页面已启用控制' : !state.connected ? state.message || '等待机械臂 USB 通信' : !state.power_ok ? '等待有效的供电电压反馈' : '启用当前页面的控制会话';
   $('#arm').classList.toggle('engaged', Boolean(state.armed));
   $('#twin-status').textContent = modelError ? '模型加载失败' : !modelReady ? '加载模型' : state.connected ? '实测姿态' : initialized ? '反馈已暂停' : '等待反馈';
@@ -678,16 +701,16 @@ function render() {
 
 async function poll() {
   try {
-    const response = await fetch('/api/state', { headers, cache: 'no-store', signal: AbortSignal.timeout(900) });
+    const response = await fetch('/api/state', { headers, cache: 'no-store', signal: AbortSignal.timeout(1500) });
     if (!response.ok) throw Error('连接中断');
     const latest = await response.json();
-    if (transportLost) {
-      notice('服务连接已恢复');
-      transportLost = false;
-    }
+    if (transportLost) notice('服务连接已恢复');
+    transportLost = stateDelayed = false;
+    pollFailures = 0;
     const disconnected = state.connected && !latest.connected;
     const disarmed = state.armed && !latest.armed;
     state = latest;
+    twin.setJointProfile(calibratedJoints(state), state.fastrua_control_model_signature);
     if (disconnected || disarmed) {
       cancelJog();
       if (disarmed) armedLocally = false;
@@ -707,25 +730,40 @@ async function poll() {
       notice(state.result, /中断|无效|失效|未到位|碰撞|跟踪偏差|未通过|超时|已停止/.test(state.result));
     }
     lastResult = state.result;
+    const park = state.console_motion;
+    if (park?.action === 'park' && park.message !== lastParkMessage) {
+      lastParkMessage = park.message;
+      notice(park.message, park.status === 'interrupted');
+    }
   } catch {
-    transportLost = true;
-    if (initialized) notice('本机服务连接中断，实时控制已锁定', true);
-    state = {};
-    armedLocally = false;
-    key = null;
+    stateDelayed = true;
     cancelJog();
+    if (++pollFailures >= 3 && !transportLost) {
+      transportLost = true;
+      armedLocally = false;
+      key = null;
+      if (initialized) notice('服务暂不可达，控制已暂停', true);
+    }
   } finally {
     render();
-    if (active) setTimeout(poll, document.hidden ? 320 : 85);
+    if (active) setTimeout(poll, document.hidden ? 1000 : stateDelayed ? 200 : 120);
   }
 }
-setInterval(() => {
-  if (active && armedLocally && state.armed && !document.hidden) api('heartbeat').catch(() => {
-    armedLocally = false;
-    cancelJog();
-    render();
-  });
-}, 450);
+setInterval(async () => {
+  if (!active || !armedLocally || !state.armed || transportLost || document.hidden || heartbeatPending) return;
+  heartbeatPending = true;
+  try {
+    await api('heartbeat');
+  } catch (error) {
+    // A delayed HTTP reply does not establish that the controller released the lease.
+    if (!(error instanceof TypeError) && !['TimeoutError', 'AbortError'].includes(error.name)) {
+      armedLocally = false;
+      cancelJog();
+    }
+  } finally {
+    heartbeatPending = false;
+  }
+}, 400);
 function release() {
   cancelJog();
   if (!armedLocally || !key) return;

@@ -9,7 +9,7 @@ const $ = selector => document.querySelector(selector);
 export function createHistory(telemetry, twin) {
   let sessions = [], current, selected, rows = [], events = [], cursor = 0, paused = false, loading = false, generation = 0;
   function draw() {
-    telemetry.load(rows, events);
+    telemetry.load(rows, events, sessions.find(session => session.id === selected)?.metadata?.clock);
     twin.setTrace(rows.filter(row => row.connected && row.tcp).map(row => row.tcp));
     const duration = rows.length > 1 ? rows.at(-1).stamp - rows[0].stamp : 0;
     $('#history-summary').textContent = `${rows.length} 个采样 · ${duration.toFixed(1)} s`;
@@ -23,9 +23,10 @@ export function createHistory(telemetry, twin) {
     if (!events.length) table.insertRow().insertCell().textContent = '此记录暂无阶段标注';
   }
   async function load() {
-    if (loading || paused || !selected) return;
+    if (loading || paused || !selected || document.hidden) return;
     loading = true;
     const token = generation;
+    const previousCursor = cursor, previousEvents = events.length;
     try {
       let more = true;
       while (more && token === generation) {
@@ -35,7 +36,7 @@ export function createHistory(telemetry, twin) {
         if (token !== generation) return;
         rows.push(...batch.samples); cursor = batch.cursor; events = batch.events; more = batch.more;
       }
-      if (token === generation) draw();
+      if (token === generation && (cursor !== previousCursor || events.length !== previousEvents || !rows.length)) draw();
     } catch (error) { $('#history-summary').textContent = error.message; }
     finally { loading = false; }
   }
@@ -45,9 +46,12 @@ export function createHistory(telemetry, twin) {
     $('#history-zip').href = `/api/history/archive?id=${id}`;
     load();
   }
+  let listing = false;
   async function refresh() {
+    if (listing || document.hidden) return;
+    listing = true;
     try {
-      const response = await fetch('/api/history/sessions', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+      const response = await fetch('/api/history/sessions', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
       if (!response.ok) return;
       const data = await response.json(); sessions = data.sessions; current = data.active?.id;
       const selection = $('#history-session');
@@ -56,8 +60,9 @@ export function createHistory(telemetry, twin) {
         if (selected && sessions.some(s => s.id === selected)) selection.value = selected;
       }
       if (!selected) choose(current);
-      await load();
-    } catch { $('#history-summary').textContent = '记录服务连接中…'; }
+    } catch {
+      if (!selected) $('#history-summary').textContent = '记录暂不可用，正在重试…';
+    } finally { listing = false; }
   }
   $('#history-session').onchange = event => choose(event.target.value);
   $('#history-live').onclick = () => { paused = false; $('#history-pause').textContent = '暂停跟随'; $('#history-pause').setAttribute('aria-pressed', 'false'); choose(current); };
@@ -67,6 +72,8 @@ export function createHistory(telemetry, twin) {
     const blob = new Blob([JSON.stringify({ session: sessions.find(s => s.id === selected), samples: rows, events }, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob); Object.assign(document.createElement('a'), { href: url, download: `trajectory-${selected}.json` }).click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  setInterval(refresh, 1500); refresh();
+  setInterval(refresh, 8000);
+  setInterval(load, 1600);
+  refresh();
   return { refresh };
 }

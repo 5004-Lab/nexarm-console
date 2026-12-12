@@ -1,0 +1,49 @@
+:root {
+  color-scheme: light;
+  font: 15px/1.4 Arial, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: #222931;
+  --muted: #596b7b;
+  --line: #ccd5df;
+  --blue: #185883;
+  --blue-dark: #143d5c;
+  --soft: #edf2f6;
+  --paper: #fff;
+  --desk: #edf1f5;
+  --panel-head: #f6f8fa;
+  --well: #111b26;
+  --gutter: clamp(8px, 1vw, 18px);
+}
+
+.app-bar, .brand, .status-items { display: flex; align-items: center; }
+.app-bar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-height: 54px;
+  padding: 7px var(--gutter);
+  background: #f8f9fa;
+  border-bottom: 1px solid var(--line);
+}
+.brand { gap: 9px; color: #1d2630; text-decoration: none; white-space: nowrap; }
+.brand > span { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 2px; background: #17486a; color: white; font-weight: 700; }
+.brand b { font-size: 22px; letter-spacing: -.45px; }
+.brand i { width: 1px; height: 17px; background: #aeb8c2; }
+.brand small, .status-items { color: var(--muted); font-size: 13px; }
+.status-items { gap: 6px 12px; flex-wrap: wrap; }
+.page-nav { display: flex; flex-wrap: wrap; gap: 0 1px; padding: 0 var(--gutter); background: #e3e8ed; border-bottom: 1px solid #b9c3cc; }
+.page-nav a { display: flex; align-items: center; min-height: 38px; padding: 6px clamp(8px, 1.1vw, 16px); border-top: 2px solid transparent; color: #3a4652; text-decoration: none; white-space: nowrap; font-weight: 650; }
+.page-nav a:hover { background: #f1f4f7; }
+.page-nav a[aria-current="page"] { color: var(--blue-dark); background: var(--paper); border-color: #21618d; box-shadow: inset 1px 0 #c6ccd3, inset -1px 0 #c6ccd3; }
+.page-nav a[href="/fastrua/real/"] { margin-inline-start: 6px; }
+
+@media (max-width: 700px) {
+  .page-nav a { padding-inline: 8px; min-height: 35px; font-size: 13px; }
+  .page-nav a[href="/fastrua/real/"] { margin-inline-start: 0; }
+}
+@media (max-width: 520px) {
+  .app-bar .brand :is(i, small) { display: none; }
+}
+@media (max-width: 380px) {
+  .app-bar { gap: 4px 8px; }
+  .brand b { font-size: 19px; }
+}

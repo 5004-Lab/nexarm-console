@@ -4,7 +4,8 @@ import { DataZoomComponent, GraphicComponent, GridComponent, LegendComponent, To
 import { SVGRenderer } from 'echarts/renderers';
 import joints from './joints.json';
 import reach from './reach.json';
-import { jointAngle } from './joint-units.js';
+import { calibratedJoints, jointBounds } from './fastrua-endpoint.js';
+import { mountTrajectory } from './fastrua-trajectory.js';
 import { plotSamples, channelPoints, timeTooltip, readingLabel } from './telemetry-series.js';
 
 use([CustomChart, LineChart, ScatterChart, DataZoomComponent, GraphicComponent, GridComponent, LegendComponent, TooltipComponent, VisualMapContinuousComponent, SVGRenderer]);
@@ -13,8 +14,8 @@ use([CustomChart, LineChart, ScatterChart, DataZoomComponent, GraphicComponent, 
 const gem = ['#0072BD', '#D95319', '#EDB120', '#7E2F8E', '#77AC30', '#4DBEEE'];
 const fontFamily = 'Arial, "PingFang SC", "Microsoft YaHei", sans-serif';
 const axisNames = joints.map((_, i) => `J${i + 1}`);
-const limits = joints.map((joint, i) => [jointAngle(i, joint.min), jointAngle(i, joint.max)].sort((a, b) => a - b));
-const closedAngle = limits[5][1];
+const configuredLimits = jointBounds(joints);
+const closedAngle = configuredLimits[5][1];
 let displaySeconds = 0;
 let operationEvents = [];
 const figures = {
@@ -39,17 +40,17 @@ export function chart(signal) {
 
 export function jointRangeTable() {
   return `<section class="panel range-panel" aria-labelledby="range-panel-title">
-    <header class="panel-header"><h2 id="range-panel-title">六轴运动范围</h2><span class="chart-unit">模型角度 (°)</span></header>
+    <header class="panel-header"><h2 id="range-panel-title">六轴运动范围</h2><span class="chart-unit">软件行程 (°)</span></header>
     <div class="range-body">
-    <table aria-label="各舵机常规角度范围与实测">
+    <table aria-label="六轴软件行程上下限与实测">
       <thead><tr><th scope="col">关节</th><th scope="col">下限</th><th scope="col">实测</th><th scope="col">上限</th></tr></thead>
       <tbody>${joints.map((joint, i) => `<tr data-limit="${i}" style="--trace:${gem[i]}">
         <th scope="row" title="${joint.name}"><i></i>J${i + 1} <span>${joint.name}</span></th>
-        <td>${limits[i][0].toFixed(1)}</td><td><output>—</output></td><td>${limits[i][1].toFixed(1)}</td>
+        <td class="range-bound">${configuredLimits[i][0].toFixed(1)}</td><td><output>—</output></td><td class="range-bound">${configuredLimits[i][1].toFixed(1)}</td>
       </tr>`).join('')}</tbody>
     </table>
     </div>
-    <footer class="figure-note">常规行程 · 红色实测值表示超出范围</footer>
+    <footer class="figure-note" id="range-source">来源：本机 joints.json · 红色表示实测超出软件行程</footer>
   </section>`;
 }
 
@@ -121,7 +122,7 @@ function timeOption(figure, samples, compact = false) {
   };
 }
 
-function rangeOption(measured) {
+function rangeOption(measured, limits) {
   return {
     ...base,
     grid: { ...grid, left: 46, right: 25, top: 23, bottom: 46 },
@@ -130,7 +131,7 @@ function rangeOption(measured) {
       axisTick: { show: false }, splitLine: { ...axis.splitLine, show: true } },
     tooltip: { ...tip, formatter: ({ data }) => {
       const [axisIndex, min, max, value] = data;
-      return `${axisNames[axisIndex]} ${joints[axisIndex].name}\n常规范围  ${min.toFixed(1)}° ～ ${max.toFixed(1)}°\n实测  ${value == null ? '—' : rounded(value) + '°'}`;
+      return `${axisNames[axisIndex]} ${joints[axisIndex].name}\n软件行程  ${min.toFixed(1)}° ～ ${max.toFixed(1)}°\n实测  ${value == null ? '—' : rounded(value) + '°'}`;
     } },
     series: [{
       type: 'custom', dimensions: ['axis', 'min', 'max', 'angle'], encode: { x: ['min', 'max', 'angle'], y: 'axis' },
@@ -232,23 +233,29 @@ export function createTelemetry() {
   let revision = null;
   let refresh = 0;
   let archiveMode = false;
+  let archiveClock;
   let historyVersion = 0;
+  const updateTrajectory = mountTrajectory(document.querySelector('.trajectory-panel'));
   const limitRows = [...document.querySelectorAll('[data-limit]')];
+  const rangeSource = document.querySelector('#range-source');
+  let limits = configuredLimits;
+  let rangeSignature;
+  let hasProfile = false;
   const plots = [...document.querySelectorAll('[data-figure]')].map(panel => {
     const key = panel.dataset.figure;
-    const option = key === 'range' ? () => rangeOption(angles)
+    const option = key === 'range' ? () => rangeOption(angles, limits)
       : key === 'workspace' ? host => reachOption(host, tcp)
       : () => timeOption(figures[key], history[key], Boolean(panel.closest('#page-control')));
-    const version = key === 'range' ? () => angles?.join(',')
+    const version = key === 'range' ? () => `${hasProfile}:${rangeSignature}:${angles?.join(',')}`
       : key === 'workspace' ? () => tcp?.slice(0, 2).join(',')
       : () => `${history[key].at(-1)?.stamp}:${historyVersion}:${displaySeconds}`;
     return mountFigure(panel, option, version);
   });
 
-  function add(key, stamp, values) {
+  function add(key, stamp, values, moving, jointError) {
     const series = history[key];
     if (series.at(-1)?.stamp > stamp) series.length = 0;
-    series.push({ stamp, values });
+    series.push({ stamp, values, moving, jointError });
     if (key === 'sync' && series.length > 10000) series.shift();
   }
 
@@ -257,14 +264,29 @@ export function createTelemetry() {
     refresh = setTimeout(() => {
       refresh = 0;
       plots.forEach(plot => plot());
+      updateTrajectory(history.tcp, historyVersion, archiveMode, archiveClock);
     }, 145);
   }
 
   return {
     update(state) {
+      const profile = calibratedJoints(state);
+      const signature = state.fastrua_control_model_signature;
+      const rangeChanged = Boolean(profile) !== hasProfile || signature !== rangeSignature;
+      if (rangeChanged) {
+        rangeSignature = signature;
+        hasProfile = Boolean(profile);
+        limits = profile ? jointBounds(profile) : configuredLimits;
+        rangeSource.textContent = (profile ? '控制器标定：J1–J5 原机配置 + 实测，J6 原机配置' : '来源：本机 joints.json') + ' · 红色表示超出软件行程';
+        limitRows.forEach((row, i) => {
+          row.cells[1].textContent = limits[i][0].toFixed(1);
+          row.cells[3].textContent = limits[i][1].toFixed(1);
+          const joint = (profile ?? joints)[i];
+          row.title = `配置编码器计数 ${joint.min}–${joint.max}`;
+        });
+      }
       const live = state.connected && state.angles;
-      if (live && revision === state.revision) return;
-      if (!live && angles === null) return;
+      if (!rangeChanged && (live ? revision === state.revision : angles === null)) return;
       angles = live ? state.angles : null;
       tcp = live ? state.tcp : null;
       limitRows.forEach((row, i) => {
@@ -272,14 +294,15 @@ export function createTelemetry() {
         row.querySelector('output').textContent = angle == null ? '—' : angle.toFixed(1);
         row.classList.toggle('outside', angle != null && (angle < limits[i][0] - 0.01 || angle > limits[i][1] + 0.01));
       });
-      if (live && !archiveMode) {
+      if (live && !archiveMode && revision !== state.revision) {
         revision = state.revision;
         add('angle', revision, angles);
         add('speed', revision, state.velocity);
         add('acceleration', revision, state.acceleration);
-        add('tcp', revision, tcp);
+        const jointError = state.action_angles?.map((value, i) => Number.isFinite(value) && Number.isFinite(angles[i]) ? value - angles[i] : null);
+        add('tcp', revision, tcp, state.moving, jointError);
         add('gripper', revision, [Math.max(0, Math.min(100, 100 * (1 - angles[5] / closedAngle)))]);
-        add('error', revision, state.action_angles?.map((value, i) => value - angles[i]));
+        add('error', revision, jointError);
       } else if (!live && !archiveMode) {
         revision = null;
         Object.values(history).forEach(series => { series.length = 0; });
@@ -292,8 +315,9 @@ export function createTelemetry() {
       add('sync', stamp, [skew]);
       redraw();
     },
-    load(samples, events = []) {
+    load(samples, events = [], clock) {
       archiveMode = true;
+      archiveClock = clock;
       for (const key of ['angle', 'speed', 'acceleration', 'tcp', 'gripper', 'error', 'sync']) history[key] = [];
       for (const sample of samples) {
         const stamp = sample.stamp;
@@ -301,9 +325,10 @@ export function createTelemetry() {
         add('angle', stamp, actual);
         add('speed', stamp, sample.velocity);
         add('acceleration', stamp, sample.acceleration);
-        add('tcp', stamp, sample.connected ? sample.tcp : null);
+        const jointError = actual && sample.action_angles?.map((value, i) => Number.isFinite(value) && Number.isFinite(actual[i]) ? value - actual[i] : null);
+        add('tcp', stamp, sample.connected ? sample.tcp : null, sample.moving, jointError);
         add('gripper', stamp, actual ? [Math.max(0, Math.min(100, 100 * (1 - actual[5] / closedAngle)))] : null);
-        add('error', stamp, actual && sample.action_angles ? sample.action_angles.map((v, i) => v - actual[i]) : null);
+        add('error', stamp, jointError);
         add('sync', stamp, Number.isFinite(sample.images?.wrist?.pose_skew_ms) ? [sample.images.wrist.pose_skew_ms] : null);
       }
       operationEvents = events;

@@ -87,6 +87,11 @@ def bridge_move(positions):
     return packet(BRIDGE_WRITE, struct.pack("<6h", *positions))
 
 
+def normal_move(positions, duration=400):
+    # Official SDK sync_write_servos: six native positions followed by time_ms.
+    return packet(70, struct.pack("<6hH", *positions, duration))
+
+
 def download_frame(group, total, index, frame, actual):
     servos = frame["servos"]
     duration = frame["time"]
@@ -133,6 +138,7 @@ class Controller:
         self.board = None
         self.group_times = {}
         self.group_frames = {}
+        self.policy_stream = None
         self.result = None
         self.log_id = 0
         self.logs = deque(maxlen=1800)
@@ -200,7 +206,7 @@ class Controller:
                     "loop": task["loop"],
                 },
                 "settling": now < self.in_flight_until,
-                "moving": motion is not None or now < self.in_flight_until,
+                "moving": motion is not None or self.policy_stream is not None or now < self.in_flight_until,
                 "motion_phase": None if motion is None or motion["xyz"] is None else {
                     "name": "按实测位置重新规划" if motion["replan"] else motion["phases"][motion["phase_index"]]["name"],
                     "index": motion["phase_index"] + 1,
@@ -226,10 +232,12 @@ class Controller:
 
     def hold(self, now):
         self.pending.clear()
-        if self.moving and self.bridge_ready and self.feedback_ok(now):
-            self.pending.append((bridge_move(self.positions()), 0, None, None))
+        if self.moving and self.feedback_ok(now):
+            hold = bridge_move(self.positions()) if self.bridge_ready else normal_move(self.positions(), 100)
+            self.pending.append((hold, 0, None, None))
         self.moving.clear()
         self.motion = None
+        self.policy_stream = None
         self.task = None
         self.in_flight_until = 0
 
@@ -265,13 +273,14 @@ class Controller:
         motion.update(target=target, origin=start, cursor=0.0, command=None,
                       sent_at=None, phase_started=None, sampled_feedback=None)
 
-    def begin_motion(self, target, duration, label, xyz=None, phases=None):
+    def begin_motion(self, target, duration, label, xyz=None, phases=None, tolerance_ticks=5):
         start = self.positions()
         bounds = kinematics.joint_limits(start)
         stages = phases or [{"name": label, "positions": target}]
         kinematics.check_path(start, stages[0]["positions"], bounds)
         self.motion = {
             "label": label, "bounds": bounds, "torque_ready_at": None,
+            "tolerance_ticks": tolerance_ticks,
             "xyz": xyz, "replan": None, "replans": 0,
             "preferred_speed": max(abs(a - b) for a, b in zip(start, target)) * 1000 / duration if duration else None,
         }
@@ -343,7 +352,32 @@ class Controller:
                 return {}
             if not self.feedback_ok(now) or not self.power_ok(now):
                 raise ValueError("反馈或电压不可用")
-            if self.task or self.board is not None or self.pending or self.motion:
+            if action == "policy-step":
+                if self.task or self.board is not None or self.pending or self.motion:
+                    raise ValueError("请先完成其他操作")
+                angles = data.get("angles")
+                if not isinstance(angles, list) or len(angles) != 6:
+                    raise ValueError("策略需要六轴目标")
+                backend = data.get("backend", "bridge")
+                if backend not in ("bridge", "normal_sync"):
+                    raise ValueError("未知的策略执行协议")
+                if backend == "normal_sync" and self.bridge_started is not None:
+                    raise ValueError("请先恢复常规协议模式")
+                if self.policy_stream and self.policy_stream["backend"] != backend:
+                    raise ValueError("请停止当前策略后再切换执行协议")
+                actual = self.positions()
+                goal = [kinematics.position_for_angle(i, a) for i, a in enumerate(angles)]
+                if max(abs(a - b) for a, b in zip(actual, goal)) > 55:
+                    raise ValueError("策略单步目标距离实测位置不能超过 55 编码器单位")
+                kinematics.check_path(actual, goal, kinematics.joint_limits(actual))
+                if self.policy_stream is None:
+                    self.policy_stream = {"backend": backend, "progress": actual[:], "progress_at": [now] * 6,
+                                          "sampled_feedback": None, "command": None,
+                                          "torque_ready_at": None, "params_sent": False}
+                self.policy_stream.update(goal=goal, expires=now + 0.8)
+                self.message("ACT 连续目标已通过路径检查")
+                return {}
+            if self.task or self.board is not None or self.pending or self.motion or self.policy_stream:
                 raise ValueError("请等待当前操作完成，或按停止")
             self.limits = kinematics.joint_limits(self.positions())
             if action == "move-target":
@@ -376,7 +410,8 @@ class Controller:
                 for i, value in enumerate(angles):
                     if value is not None:
                         target[i] = kinematics.position_for_angle(i, value)
-                self.begin_motion(target, 0, "关节运动")
+                tolerance = integer(data.get("completion_tolerance_ticks", 5), 5, 12, "到位容差")
+                self.begin_motion(target, 0, "关节运动", tolerance_ticks=tolerance)
                 self.message("关节路径检查通过，开始运动")
                 return {}
             if action == "torque":
@@ -456,10 +491,10 @@ class Controller:
 
     def transmit(self, link, frame):
         link.write(frame)
-        if frame[4] == BRIDGE_WRITE and len(frame) == 18:
+        if (frame[4] == BRIDGE_WRITE and len(frame) == 18) or (frame[4] == 70 and len(frame) == 20):
             task = self.task or {}
             recording = task.get("capture") if task.get("capture_ready") else None
-            self.commands.append((time.monotonic(), struct.unpack("<6h", frame[5:-1]), recording, task.get("loop")))
+            self.commands.append((time.monotonic(), struct.unpack("<6h", frame[5:17]), recording, task.get("loop")))
         self.log("hex", f"[TX] {frame.hex(' ').upper()}")
 
     def update_feedback(self, joints, now):
@@ -589,7 +624,7 @@ class Controller:
         largest = max(remaining)
         settled = not self.velocity or max(map(abs, self.velocity)) <= 3.0
         tcp_error = math.dist(kinematics.tcp(actual), xyz) if xyz is not None and final else None
-        reached = largest <= 5 if tcp_error is None else tcp_error <= 3.0 and largest <= 12
+        reached = largest <= motion["tolerance_ticks"] if tcp_error is None else tcp_error <= 3.0 and largest <= 12
         if final and reached and (motion["command"] is None or (motion["command"] == goal and settled)):
             if motion["command"] is not None and largest > 5:
                 self.transmit(link, bridge_move(actual))
@@ -623,6 +658,9 @@ class Controller:
             return
         if motion["torque_ready_at"] is None:
             if any(value is not True for value in self.torque):
+                # Reset any stale servo goal before re-enabling torque after reset.
+                self.transmit(link, packet(BRIDGE_PARAMS, struct.pack("<BH", 75, 165)))
+                self.transmit(link, bridge_move(actual))
                 self.transmit(link, packet(BRIDGE_TORQUE, b"\x01"))
                 self.torque[:] = [True] * 6
                 motion["torque_ready_at"] = now + 0.05
@@ -687,6 +725,62 @@ class Controller:
         self.in_flight_until = now + 0.25
         self.moving.update(i + 1 for i, (a, b) in enumerate(zip(actual, command)) if a != b)
 
+    def tick_policy(self, link, now):
+        stream = self.policy_stream
+        if now >= stream["expires"]:
+            self.stop(now, True, "ACT 目标流中断，已停止")
+            return
+        if stream["sampled_feedback"] == self.last_feedback:
+            return
+        bridge = stream["backend"] == "bridge"
+        if bridge and self.bridge_started is None:
+            self.transmit(link, packet(BRIDGE_MODE, b"\x01"))
+            self.bridge_started = now
+            self.bridge_reference = self.feedback[:]
+            return
+        if bridge and not self.bridge_ready:
+            return
+        actual, goal = self.positions(), stream["goal"]
+        bounds = kinematics.joint_limits(actual)
+        # A retreat target can become outward after a few ticks of overshoot.
+        # Hold at the fresh boundary instead of commanding back outside it.
+        goal = [max(lo, min(hi, p)) for p, (lo, hi) in zip(goal, bounds)]
+        stream["goal"] = goal
+        if not stream["params_sent"]:
+            if bridge:
+                self.transmit(link, packet(BRIDGE_PARAMS, struct.pack("<BH", 75, 165)))
+            stream["params_sent"] = True
+        if stream["torque_ready_at"] is None:
+            if any(value is not True for value in self.torque):
+                self.transmit(link, bridge_move(actual) if bridge else normal_move(actual, 100))
+                self.transmit(link, packet(BRIDGE_TORQUE if bridge else TORQUE, b"\x01"))
+                self.torque[:] = [True] * 6
+                stream["torque_ready_at"] = now + 0.05
+                return
+            stream["torque_ready_at"] = now
+        if now < stream["torque_ready_at"]:
+            return
+        stream["sampled_feedback"] = self.last_feedback
+        for i, (measured, target) in enumerate(zip(actual, goal)):
+            if abs(measured - stream["progress"][i]) >= 3:
+                stream["progress"][i] = measured
+                stream["progress_at"][i] = now
+            if abs(target - measured) > 55:
+                self.stop(now, True, f"ACT J{i + 1} 跟踪偏差超过 55，已停止")
+                return
+            if abs(target - measured) > 12 and now - stream["progress_at"][i] > 1.45:
+                self.stop(now, True, f"ACT J{i + 1} 编码器无进展，已停止")
+                return
+        try:
+            kinematics.check_path(actual, goal, kinematics.joint_limits(actual))
+        except ValueError as error:
+            self.stop(now, True, f"ACT 实测路径检查失败：{error}")
+            return
+        if goal != stream["command"]:
+            self.transmit(link, bridge_move(goal) if bridge else normal_move(goal))
+            stream["command"] = goal[:]
+            self.moving.update(i + 1 for i, (a, b) in enumerate(zip(actual, goal)) if a != b)
+
     def tick(self, link, now):
         if self.board_stop_pending:
             self.transmit(link, packet(GROUP_STOP))
@@ -711,6 +805,9 @@ class Controller:
                 else:
                     self.torque[device - 1] = torque
         if self.pending or self.owner is None:
+            return
+        if self.policy_stream:
+            self.tick_policy(link, now)
             return
         if self.motion:
             self.tick_motion(link, now)
@@ -834,7 +931,7 @@ class ConsoleHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
 
 
-def application(controller, origin, camera, view_password=None, recorder=None, external_camera=None, history=None, depth_camera=None, episodes=None):
+def application(controller, origin, camera, view_password=None, recorder=None, external_camera=None, history=None, depth_camera=None, episodes=None, read_only=False):
     key = secrets.token_urlsafe(32)
     viewing = view_password is not None
     authorization = "Basic " + base64.b64encode(f"nexarm:{view_password}".encode()).decode() if viewing else ""
@@ -999,6 +1096,7 @@ def application(controller, origin, camera, view_password=None, recorder=None, e
                 self.camera_frame(depth_camera, with_pose=False, color=True)
             elif self.path == "/api/state":
                 state = controller.snapshot(None if viewing else self.client())
+                state["read_only"] = read_only or viewing
                 if viewing:
                     state["remote_view"] = True
                 self.response(state)
@@ -1065,9 +1163,9 @@ def application(controller, origin, camera, view_password=None, recorder=None, e
                 self.response({"error": str(exc)}, 404 if isinstance(exc, FileNotFoundError) else 409)
 
         def do_POST(self):
-            if viewing:
+            if viewing or read_only:
                 self.close_connection = True
-                self.response({"error": "局域网页面仅供查看"}, 403)
+                self.response({"error": "只读服务未启用运动入口" if read_only else "局域网页面仅供查看"}, 403)
                 return
             client = self.client()
             if (not self.allowed_host() or self.headers.get("Origin") != origin or client is None
@@ -1119,6 +1217,7 @@ def application(controller, origin, camera, view_password=None, recorder=None, e
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--read-only", action="store_true", help="GET observations only; all POST controls disabled")
     parser.add_argument("--port", type=int, default=8765, help="loopback HTTP port")
     parser.add_argument("--device", help="NexArm serial device when more than one is present")
     parser.add_argument("--camera-device", help="Name or UID of the robot arm USB camera")
@@ -1151,7 +1250,7 @@ def main():
     episode_worker = threading.Thread(target=episodes.run, daemon=True)
     episode_worker.start()
     origin = f"http://127.0.0.1:{args.port}"
-    server = ConsoleHTTPServer(("127.0.0.1", args.port), application(controller, origin, camera, recorder=recorder, external_camera=external_camera, history=history, depth_camera=depth_camera, episodes=episodes))
+    server = ConsoleHTTPServer(("127.0.0.1", args.port), application(controller, origin, camera, recorder=recorder, external_camera=external_camera, history=history, depth_camera=depth_camera, episodes=episodes, read_only=args.read_only))
     lan_thread = None
     if args.lan_host:
         lan_origin = f"http://{args.lan_host}:{args.port}"

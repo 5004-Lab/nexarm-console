@@ -82,6 +82,20 @@ class CameraHTTPTest(unittest.TestCase):
         authorization = "Basic " + base64.b64encode(b"nexarm:test-password-long").decode()
         self.assertEqual(self.get(server, "/api/camera/external", {"Authorization": authorization})[0], 200)
 
+    def test_read_only_service_serves_images_but_rejects_motion(self):
+        server = ConsoleHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        server.RequestHandlerClass = application(
+            self.controller, f"http://127.0.0.1:{server.server_port}", self.wrist,
+            read_only=True)
+        self.start(server)
+        self.assertEqual(self.get(server, "/api/camera")[0], 200)
+        with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as connection:
+            connection.request("POST", "/api/arm", body="{}",
+                               headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 403)
+            self.assertIn("只读", json.loads(response.read())["error"])
+
     def test_control_gateway_relays_external_camera(self):
         upstream = self.server()
         gateway = GatewayServer(("127.0.0.1", 0), BaseHTTPRequestHandler)

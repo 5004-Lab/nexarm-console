@@ -7,6 +7,7 @@ import joints from './joints.json';
 import workcell from './workcell.json';
 import sampledReach from './reach.json';
 import { toScene, fromScene } from './target-space.js';
+import { toPulse, toRadians } from './fastrua-endpoint.js';
 
 export function createTwin(host, onLoad) {
   let dirty = true;
@@ -16,7 +17,7 @@ export function createTwin(host, onLoad) {
     renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   } catch {
     onLoad('此浏览器无法创建 WebGL 视口');
-    return { update() {}, view() {}, pick() {}, target() {}, targetSnap() {}, setPath() {}, setTrace() {} };
+    return { update() {}, setJointProfile() {}, commandPosition() {}, view() {}, pick() {}, target() {}, targetSnap() {}, setPath() {}, setTrace() {} };
   }
   renderer.setPixelRatio(Math.min(devicePixelRatio, 1.8));
   renderer.shadowMap.enabled = true;
@@ -197,6 +198,10 @@ export function createTwin(host, onLoad) {
 
   let robot;
   let readings;
+  let jointProfile = joints;
+  let profileSignature;
+  let lastCommandKey;
+  let lastCommandPoint;
   let error = false;
   const manager = new THREE.LoadingManager();
   manager.onLoad = () => {
@@ -242,12 +247,14 @@ export function createTwin(host, onLoad) {
     }
   };
 
+  function setEncoderPose(pulses) {
+    robot.setJointValues(Object.fromEntries(jointProfile.map((joint, i) => [
+      joint.joint, toRadians(joint, pulses[i]),
+    ])));
+  }
+
   function applyReadings() {
-    if (!robot || !readings) return;
-    const values = Object.fromEntries(joints.map((joint, i) => [
-      joint.joint, joint.sign * (readings[i][0] - joint.zero) / joint.ticks,
-    ]));
-    robot.setJointValues(values);
+    if (robot && readings) setEncoderPose(readings.map(([pulse]) => pulse));
   }
 
   loader.load('/model/nexarm.urdf', model => {
@@ -255,6 +262,7 @@ export function createTwin(host, onLoad) {
     robot.rotation.x = -Math.PI / 2;
     for (const joint of Object.values(robot.joints)) joint.ignoreLimits = true;
     robot.links.gripper_link.add(flange);
+    flange.add(new THREE.AxesHelper(0.034));
     scene.add(robot);
     invalidate();
     applyReadings();
@@ -282,6 +290,27 @@ export function createTwin(host, onLoad) {
     renderer.render(scene, camera);
   });
   return {
+    setJointProfile(profile, signature) {
+      if (signature === profileSignature && Boolean(profile) === (jointProfile !== joints)) return;
+      profileSignature = signature;
+      jointProfile = profile ?? joints;
+      lastCommandKey = undefined;
+      applyReadings();
+      invalidate();
+    },
+    commandPosition(angles) {
+      if (!robot || !readings || angles.length !== jointProfile.length || !angles.every(Number.isFinite)) return null;
+      // The controller reports rounded angles. Recover its last integer encoder command.
+      const pulses = angles.map((degrees, i) => toPulse(jointProfile[i], degrees));
+      const key = pulses.join(',');
+      if (key === lastCommandKey) return lastCommandPoint;
+      setEncoderPose(pulses);
+      const point = robot.links.base_link.worldToLocal(flange.getWorldPosition(new THREE.Vector3()));
+      applyReadings();
+      lastCommandKey = key;
+      lastCommandPoint = point.toArray().map(value => value * 1000);
+      return lastCommandPoint;
+    },
     update(value) {
       const changed = !readings || value.some((joint, i) => joint[0] !== readings[i][0]);
       readings = value;

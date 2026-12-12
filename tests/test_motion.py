@@ -74,6 +74,37 @@ class MotionTest(unittest.TestCase):
         first = plant.sent[:8]
         self.assertLess(max(b[0] - a[0] for a, b in zip(first, first[1:])), 0.26)
 
+    def test_explicit_joint_tolerance_accepts_measured_servo_deadband(self):
+        for tolerance, succeeds in ((5, False), (10, True)):
+            controller, plant, now = self.controller()
+            goal = self.start.copy()
+            goal[2] += 20
+            controller.begin_motion(goal, 0, "测试容差", tolerance_ticks=tolerance)
+            for index in range(1, 80):
+                tick = now + index * 0.085
+                plant.now = tick
+                # Measured elbow deadband: the encoder settles nine ticks short.
+                error = plant.command[2] - plant.positions[2]
+                plant.positions[2] += max(-6, min(6, error - 9)) if error > 9 else 0
+                controller.update_feedback([(p, 0) for p in plant.positions], tick)
+                controller.tick_motion(plant, tick)
+                if controller.motion is None:
+                    break
+            self.assertIsNone(controller.motion)
+            self.assertEqual("完成" in controller.result, succeeds)
+            if succeeds:
+                self.assertEqual(goal[2] - plant.positions[2], 9)
+
+    def test_unknown_torque_holds_feedback_before_enabling_motion(self):
+        controller, plant, now = self.controller()
+        controller.torque[:] = [None] * 6
+        goal = self.start.copy()
+        goal[2] += 80
+        controller.begin_motion(goal, 0, "上电准备")
+        self.run_motion(controller, plant, now)
+        self.assertEqual(plant.sent[0][1], self.start)
+        self.assertIn("完成", controller.result)
+
     def test_stalled_joint_does_not_report_success(self):
         controller, plant, now = self.controller(stalled=2)
         goal = self.start.copy()
