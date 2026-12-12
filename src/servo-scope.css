@@ -1,0 +1,34 @@
+#servo-scope{min-width:0;min-height:0;background:#fff;border:1px solid var(--line);font-size:13px;font-variant-numeric:tabular-nums;color:#20374b}
+#servo-scope .ss-tools{display:flex;align-items:center;flex-wrap:wrap;gap:7px 10px;padding:8px 12px;background:var(--panel-head);border-bottom:1px solid var(--line)}
+#servo-scope h2{margin:0;font-size:16px}
+#ss-live{color:#087360}
+#ss-live::before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin:0 6px 1px 0}
+#ss-state,#ss-meta{color:#52677c;font-size:12px}
+#ss-state{margin-right:auto}
+#servo-scope .ss-alert{color:#b33021;font-weight:600}
+#servo-scope .ss-still{color:#8c5719}
+#servo-scope .ss-tools :is(select,button){min-height:29px;font-size:13px;padding:4px 9px;background:white;border:1px solid #a9bed0;color:#164e75}
+#servo-scope button:not(:disabled):hover{background:#e1f0fb}
+#servo-scope .ss-body{display:grid;grid-template-columns:minmax(505px,43%) minmax(0,1fr)}
+#servo-scope .ss-data{min-width:0;padding:10px 12px;border-right:1px solid var(--line)}
+#servo-scope .ss-scroll{overflow:auto}
+#servo-scope table{width:100%;border-collapse:collapse;white-space:nowrap;margin:7px 0 6px;font-size:12px;table-layout:auto}
+#servo-scope :is(td,th){font-variant-numeric:tabular-nums;text-align:right;padding:5px 6px;border:0;border-bottom:1px solid #e3eaf1;height:30px;min-width:46px}
+#servo-scope :is(th,td):first-child{text-align:left}
+#servo-scope :is(th,td):last-child{min-width:75px}
+#servo-scope th{color:#50677a;background:#f1f5f9;font-weight:500}
+#servo-scope tbody tr{cursor:pointer}
+#servo-scope td button{padding:1px 6px;min-height:21px;border:0;font-size:12px;color:#165880;font-weight:700;background:transparent}
+#servo-scope td:nth-child(5){font-weight:700}
+#servo-scope tbody tr:hover,#servo-scope .ss-current{background:#e3f1fb}
+#servo-scope .ss-current td:first-child{box-shadow:inset 3px 0 #166593}
+#ss-summary{color:#184d72;font-size:12px;font-weight:600;margin:8px 0 4px}
+#servo-scope details{font-size:12px;color:#5d7284;line-height:1.6}
+#servo-scope summary{cursor:pointer}
+#servo-scope .ss-plot{min-width:0;padding:9px 12px;display:flex;flex-direction:column}
+#servo-scope .ss-plot-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px}
+#servo-scope .ss-plot-head strong{font-size:15px}
+#servo-scope .ss-plot-head span:before{content:'';display:inline-block;border-top:3px solid var(--c);width:15px;vertical-align:middle;margin-right:5px}
+#servo-scope .ss-plot-head span:nth-child(3):before{border-top-style:dashed}
+#ss-chart{height:292px;min-width:0;flex:1 0 292px}
+@media(max-width:1080px){#servo-scope .ss-body{display:block}#servo-scope .ss-data{border-right:0;border-bottom:1px solid var(--line)}}

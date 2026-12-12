@@ -1,4 +1,5 @@
 import './styles.css';
+import { servoScope, mountScope } from './servo-scope.js';
 import './workbench.css';
 import './fastrua-shell.css';
 import './fastrua-layout.css';
@@ -169,8 +170,9 @@ $('#app').innerHTML = `
   </div>
   <div class="work-page" id="page-capture" hidden>${episodePage}</div>
   <div class="work-page" id="page-actions" hidden>
-    <div class="page-heading"><h1>动作组与调试</h1><span>单轴点动 · 动作序列 · 串口日志</span></div>
+    <div class="page-heading"><h1>动作组与调试</h1><span>六轴监测 · 单轴点动 · 动作序列 · 串口日志</span></div>
     <p id="action-notice" class="notice" role="status"></p>
+    ${servoScope}
   <section class="advanced panel">
     <div class="advanced-layout">
       <section class="left-pane">
@@ -276,6 +278,7 @@ const twin = createTwin($('#canvas-host'), message => {
 
 installChartZoom();
 const telemetry = createTelemetry();
+const updateScope = mountScope();
 const updateGripper = mountGripperControl(perform);
 let lastParkMessage;
 createHistory(telemetry, twin);
@@ -682,6 +685,7 @@ function render() {
     (!state.armed && !state.task && !state.moving && state.board == null));
   workspace.update(state);
   telemetry.update(state);
+  try { updateScope(state, stateDelayed); } catch (e) { console.warn('Servo display', e); }
   disable(['run'], !enabled || !frames.length);
   disable(['download'], !maintenance || !frames.length);
   disable(['load', 'frame-time'], !editing);
