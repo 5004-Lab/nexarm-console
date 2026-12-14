@@ -91,6 +91,7 @@ $('#app').innerHTML = `
   <a href="#capture">数据采集</a>
   <a href="#actions">动作组与调试</a>
   <a href="/fastrua/real/">Fast-RUA 真机</a>
+  <a href="/fastrua/lento/">Lento 1.0</a>
   <a href="/fastrua/real/calibration/">相机标定</a>
   <a href="/fastrua/">Fast-RUA 仿真</a>
   <a href="/fastrua/rl/">强化学习</a>
